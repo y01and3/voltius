@@ -1,0 +1,81 @@
+name: dev-prerelease
+
+# Temporary test build of dev before the next stable release; delete with its branch, tag and release.
+# The release is created with GITHUB_TOKEN so release:published workflows never fire.
+on:
+  push:
+    tags: ['v*-rc.*']
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.create.outputs.id }}
+    steps:
+      - name: Create the draft pre-release
+        id: create
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          id=$(gh api -X POST "repos/$REPO/releases" \
+            -f "tag_name=$TAG" \
+            -f "name=Voltius $TAG (dev pre-release)" \
+            -f "body=Test build of dev before the next stable release. Not for general use." \
+            -F draft=true \
+            -F prerelease=true \
+            -f make_latest=false \
+            --jq .id)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    needs: create-release
+    uses: ./.github/workflows/build-desktop.yml
+    secrets: inherit
+    with:
+      ref: ${{ github.ref_name }}
+      release-id: ${{ needs.create-release.outputs.id }}
+
+  android:
+    needs: create-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/android-build-env
+        with:
+          keystore-base64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+
+      - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VOLTIUS_REQUIRE_SEEDED_PLUGINS: "1"
+        run: pnpm tauri android build --apk --target aarch64
+
+      - name: Upload APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          dest="Voltius_${TAG#v}_aarch64.apk"
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk "$dest"
+          gh release upload "$TAG" "$dest" --clobber -R "$REPO"
+
+  publish:
+    needs: [create-release, desktop, android]
+    if: ${{ !cancelled() && needs.create-release.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish as pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ID: ${{ needs.create-release.outputs.id }}
+        run: gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease=true -f make_latest=false
